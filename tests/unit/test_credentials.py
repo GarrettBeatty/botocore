@@ -70,7 +70,6 @@ from botocore.utils import (
     FileWebIdentityTokenLoader,
     SSOTokenLoader,
     datetime2timestamp,
-    load_config_file_profiles,
 )
 from tests import (
     BaseEnvVar,
@@ -4888,19 +4887,13 @@ def make_daemon(daemon_dir):
         daemon.stop()
 
 
-def _daemon_provider(
-    environ, profile=None, file_profile=None, profile_name='dev', **kwargs
-):
+def _daemon_provider(environ, profile=None, profile_name='dev', **kwargs):
     if profile is None:
         profile = {'credential_daemon': 'dev'}
-    if file_profile is None:
-        file_profile = profile
     config = {'profiles': {profile_name: profile}}
-    file_profiles = {profile_name: file_profile}
     return CredentialDaemonProvider(
         profile_name=profile_name,
         load_config=lambda: config,
-        load_config_file_profiles=lambda: file_profiles,
         environ=environ,
         **kwargs,
     )
@@ -4982,28 +4975,6 @@ class TestCredentialDaemonProvider:
         provider = _daemon_provider(_sock_env(daemon), {'region': 'us-west-2'})
         assert provider.load() is None
         assert daemon.connections == 0
-
-    def test_ignores_credential_daemon_only_in_credentials_file(
-        self, make_daemon
-    ):
-        daemon = make_daemon()
-        provider = _daemon_provider(
-            _sock_env(daemon), {'credential_daemon': 'dev'}, file_profile={}
-        )
-        assert provider.load() is None
-        assert daemon.connections == 0
-
-    def test_uses_config_file_value(self, make_daemon):
-        daemon = make_daemon()
-        provider = _daemon_provider(
-            _sock_env(daemon),
-            {'credential_daemon': 'from-creds-file'},
-            file_profile={'credential_daemon': 'dev'},
-        )
-        provider.load()
-        assert json.loads(daemon.requests[0])['params'] == {
-            'credential': 'dev'
-        }
 
     def test_role_arn_is_invalid(self, make_daemon):
         daemon = make_daemon()
@@ -6022,20 +5993,41 @@ class TestCredentialDaemonSession:
         creds = Session(profile='dev').get_credentials()
         assert creds.method == 'credential-daemon'
 
-    def test_credential_daemon_in_credentials_file_is_ignored(self):
+    def test_credential_daemon_in_credentials_file(self):
+        self.write_files(
+            '[profile dev]\nregion = us-east-1\n',
+            '[dev]\ncredential_daemon = dev\n',
+        )
+        creds = Session(profile='dev').get_credentials()
+        assert creds.method == 'credential-daemon'
+        assert creds.get_frozen_credentials().access_key == 'ASIADAEMON'
+        assert json.loads(self.daemon.requests[0])['params'] == {
+            'credential': 'dev'
+        }
+
+    def test_credentials_file_value_wins_over_config_file(self):
+        self.write_files(
+            '[profile dev]\ncredential_daemon = from-config\n',
+            '[dev]\ncredential_daemon = dev\n',
+        )
+        creds = Session(profile='dev').get_credentials()
+        assert creds.method == 'credential-daemon'
+        assert json.loads(self.daemon.requests[0])['params'] == {
+            'credential': 'dev'
+        }
+
+    def test_credential_daemon_in_credentials_file_wins_over_keys(self):
         self.write_files(
             '',
             '[dev]\ncredential_daemon = dev\n'
             'aws_access_key_id = file-key\n'
             'aws_secret_access_key = file-secret\n',
         )
-        session = Session(profile='dev')
-        creds = session.get_credentials()
-        assert creds.method == 'shared-credentials-file'
-        assert self.daemon.connections == 0
-        assert 'credential_daemon' in session.full_config['profiles']['dev']
+        creds = Session(profile='dev').get_credentials()
+        assert creds.method == 'credential-daemon'
+        assert self.daemon.connections == 1
 
-    def test_assume_role_ignores_credential_daemon_in_credentials_file(
+    def test_credential_daemon_in_credentials_file_with_role_arn_is_invalid(
         self,
     ):
         self.write_files(
@@ -6043,17 +6035,9 @@ class TestCredentialDaemonSession:
             'credential_source = Environment\n',
             '[dev]\ncredential_daemon = dev\n',
         )
-        os.environ.update(
-            {
-                'AWS_ACCESS_KEY_ID': 'env-key',
-                'AWS_SECRET_ACCESS_KEY': 'env-secret',
-            }
-        )
-        session = Session(profile='dev')
-        creds = session.get_credentials()
-        assert creds.method == 'assume-role'
+        with pytest.raises(CredentialDaemonInvalidConfigError):
+            Session(profile='dev').get_credentials()
         assert self.daemon.connections == 0
-        assert 'credential_daemon' in session.full_config['profiles']['dev']
 
     def test_role_arn_in_daemon_profile_is_invalid(self):
         self.write_files(
@@ -6106,9 +6090,6 @@ class TestCredentialDaemonSession:
             cache={},
             profile_name='role',
             profile_provider_builder=ProfileProviderBuilder(session),
-            load_config_file_profiles=lambda: load_config_file_profiles(
-                self.config_file
-            ),
         )
         frozen = provider.load().get_frozen_credentials()
         assert frozen.access_key == 'ASIAROLE'
@@ -6177,6 +6158,18 @@ class TestCredentialDaemonSession:
         later.load_token.return_value = 'later-token'
         session.get_component('token_provider').insert_after('sso', later)
         assert session.get_auth_token() == 'later-token'
+
+    def test_sso_session_with_daemon_in_credentials_file(self):
+        self.write_files(
+            '[profile dev]\nsso_session = my-sso\n'
+            'sso_account_id = 111122223333\nsso_role_name = Admin\n'
+            '[sso-session my-sso]\nsso_region = us-east-1\n'
+            'sso_start_url = https://example.com/start\n',
+            '[dev]\ncredential_daemon = dev\n',
+        )
+        session = Session(profile='dev')
+        assert session.get_credentials().method == 'credential-daemon'
+        assert session.get_auth_token() is None
 
     def test_no_daemon_running_sends_no_request(self):
         self.write_files('[profile dev]\ncredential_daemon = dev\n', '')

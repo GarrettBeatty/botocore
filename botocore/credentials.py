@@ -72,7 +72,6 @@ from botocore.utils import (
     SSOTokenLoader,
     create_nested_client,
     get_login_token_cache_directory,
-    load_config_file_profiles,
     parse_key_val_file,
     resolve_imds_endpoint_mode,
 )
@@ -142,9 +141,6 @@ def create_credential_resolver(session, cache=None, region_name=None):
             [env_provider, container_provider, instance_metadata_provider]
         ),
         profile_provider_builder=profile_provider_builder,
-        load_config_file_profiles=lambda: load_config_file_profiles(
-            session.get_config_variable('config_file')
-        ),
     )
 
     pre_profile = [
@@ -277,9 +273,6 @@ class ProfileProviderBuilder:
         return CredentialDaemonProvider(
             profile_name=profile_name,
             load_config=lambda: self._session.full_config,
-            load_config_file_profiles=lambda: load_config_file_profiles(
-                self._session.get_config_variable('config_file')
-            ),
         )
 
     def _create_login_provider(self, profile_name):
@@ -312,31 +305,6 @@ def _is_credential_daemon_profile(profile):
         # resolves as if credential_daemon were not set.
         return 'sso_account_id' in profile or 'sso_role_name' in profile
     return True
-
-
-def _restrict_credential_daemon_to_config_file(
-    loaded_config, config_file_profiles
-):
-    # The merged config includes the credentials file, where credential_daemon
-    # must be ignored.
-    new_profiles = {}
-    for name, profile in loaded_config.get('profiles', {}).items():
-        file_profile = config_file_profiles.get(name, {})
-        in_file = _CREDENTIAL_DAEMON_KEY in file_profile
-        if (_CREDENTIAL_DAEMON_KEY in profile) != in_file or profile.get(
-            _CREDENTIAL_DAEMON_KEY
-        ) != file_profile.get(_CREDENTIAL_DAEMON_KEY):
-            profile = dict(profile)
-            if in_file:
-                profile[_CREDENTIAL_DAEMON_KEY] = file_profile[
-                    _CREDENTIAL_DAEMON_KEY
-                ]
-            else:
-                profile.pop(_CREDENTIAL_DAEMON_KEY, None)
-        new_profiles[name] = profile
-    new_config = dict(loaded_config)
-    new_config['profiles'] = new_profiles
-    return new_config
 
 
 def _parse_if_needed(value):
@@ -1633,7 +1601,6 @@ class AssumeRoleProvider(CredentialProvider):
         prompter=getpass.getpass,
         credential_sourcer=None,
         profile_provider_builder=None,
-        load_config_file_profiles=None,
     ):
         """
         :type load_config: callable
@@ -1662,13 +1629,6 @@ class AssumeRoleProvider(CredentialProvider):
         :param credential_sourcer: A credential provider that takes a
             configuration, which is used to provide the source credentials
             for the STS call.
-
-        :type load_config_file_profiles: callable
-        :param load_config_file_profiles: A function that accepts no
-            arguments, and when called, will return the profiles parsed
-            from the shared config file only. It is used to read the
-            ``credential_daemon`` setting, which is only honored in the
-            shared config file.
         """
         #: The cache used to first check for assumed credentials.
         #: This is checked before making the AssumeRole API
@@ -1692,19 +1652,11 @@ class AssumeRoleProvider(CredentialProvider):
         self._loaded_config = {}
         self._credential_sourcer = credential_sourcer
         self._profile_provider_builder = profile_provider_builder
-        self._load_config_file_profiles = load_config_file_profiles
         self._visited_profiles = [self._profile_name]
         self._feature_ids = set()
 
     def load(self):
         self._loaded_config = self._load_config()
-        if self._load_config_file_profiles is not None and any(
-            _CREDENTIAL_DAEMON_KEY in profile
-            for profile in self._loaded_config.get('profiles', {}).values()
-        ):
-            self._loaded_config = _restrict_credential_daemon_to_config_file(
-                self._loaded_config, self._load_config_file_profiles()
-            )
         profiles = self._loaded_config.get('profiles', {})
         profile = profiles.get(self._profile_name, {})
         if self._has_assume_role_config_vars(profile):
@@ -2894,7 +2846,6 @@ class CredentialDaemonProvider(CredentialProvider):
         self,
         profile_name,
         load_config,
-        load_config_file_profiles,
         environ=None,
         connect_timeout=1.0,
         call_timeout=5.0,
@@ -2908,11 +2859,6 @@ class CredentialDaemonProvider(CredentialProvider):
         :param load_config: A function that accepts no arguments, and
             when called, will return the full configuration dictionary
             for the session (``session.full_config``).
-
-        :type load_config_file_profiles: callable
-        :param load_config_file_profiles: A function that accepts no
-            arguments, and when called, will return the profiles parsed
-            from the shared config file only.
 
         :type environ: dict
         :param environ: The environment to read the socket location
@@ -2933,7 +2879,6 @@ class CredentialDaemonProvider(CredentialProvider):
         super().__init__()
         self._profile_name = profile_name
         self._load_config = load_config
-        self._load_config_file_profiles = load_config_file_profiles
         self._environ = environ
         self._connect_timeout = connect_timeout
         self._call_timeout = call_timeout
@@ -2943,15 +2888,6 @@ class CredentialDaemonProvider(CredentialProvider):
         loaded_config = self._load_config()
         profiles = loaded_config.get('profiles', {})
         profile = profiles.get(self._profile_name, {})
-        if _CREDENTIAL_DAEMON_KEY not in profile:
-            return None
-        # credential_daemon is only honored in the shared config file.
-        file_profiles = self._load_config_file_profiles()
-        file_profile = file_profiles.get(self._profile_name, {})
-        if _CREDENTIAL_DAEMON_KEY not in file_profile:
-            return None
-        profile = dict(profile)
-        profile[_CREDENTIAL_DAEMON_KEY] = file_profile[_CREDENTIAL_DAEMON_KEY]
         if not _is_credential_daemon_profile(profile):
             return None
 
